@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Air Guitar</title>
+<style>
+  :root { --ui: rgba(20,20,28,0.62); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: #fff; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #stage { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; }
+  video { display: none; }
+
+  /* Start screen */
+  #intro {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at center, #1a1a2e 0%, #000 75%); z-index: 10; padding: 24px;
+  }
+  #intro .card { max-width: 420px; text-align: center; }
+  #intro h1 {
+    font-size: 34px; margin: 0 0 8px; letter-spacing: 1px;
+    background: linear-gradient(90deg, #fff59d, #80deea, #f48fb1);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  #intro p { color: #bbb; line-height: 1.5; margin: 6px 0; font-size: 15px; }
+  #intro ul { text-align: left; color: #ddd; line-height: 1.6; font-size: 15px; padding-left: 20px; }
+  #startBtn {
+    margin-top: 18px; font-size: 18px; font-weight: 600; padding: 14px 34px; border: 0; border-radius: 999px;
+    background: linear-gradient(90deg, #fff176, #4dd0e1, #f06292); color: #111; cursor: pointer;
+  }
+  #startBtn:disabled { opacity: .5; }
+  #status { margin-top: 14px; font-size: 14px; color: #9ad; min-height: 20px; }
+
+  /* Toolbar */
+  #bar {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 5;
+    display: none; gap: 6px; padding: 6px; border-radius: 999px; background: var(--ui);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  }
+  #bar button {
+    border: 0; background: transparent; color: #fff; font-size: 14px; padding: 10px 12px;
+    border-radius: 999px; cursor: pointer; white-space: nowrap;
+  }
+  #bar button:active { background: rgba(255,255,255,.15); }
+  #hint {
+    position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    z-index: 5; font-size: 13px; color: #eee; background: var(--ui); padding: 8px 14px; border-radius: 999px;
+    display: none; text-align: center; max-width: 92vw; transition: opacity .6s;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<video id="cam" playsinline muted autoplay></video>
+
+<div id="intro">
+  <div class="card">
+    <h1>AIR GUITAR</h1>
+    <p>Draw glowing strings in the air, then pluck them with your fingers.</p>
+    <ul>
+      <li><b>Draw a string:</b> pinch (thumb + index finger), drag, release.</li>
+      <li><b>Play:</b> swipe a fingertip through a string.</li>
+      <li><b>Pitch:</b> short strings are high, long strings are low.</li>
+    </ul>
+    <button id="startBtn" disabled>Loading…</button>
+    <div id="status">Loading hand tracker…</div>
+  </div>
+</div>
+
+<div id="hint">Pinch &amp; drag to draw a string · swipe through it to play</div>
+
+<div id="bar">
+  <button id="undoBtn">↶ Undo</button>
+  <button id="clearBtn">✕ Clear</button>
+  <button id="presetBtn">≡ 6 strings</button>
+  <button id="toneBtn">🎸 Clean</button>
+  <button id="flipBtn">⟲ Camera</button>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* ---------------------------------------------------------------
+   SETTINGS — change these to tweak the feel
+---------------------------------------------------------------- */
+const SETTINGS = {
+  maxStrings: 12,          // oldest string is removed after this
+  minStringLength: 50,     // px; shorter drawings are ignored
+  pinchOn: 0.32,           // pinch starts when thumb–index gap < this × hand size
+  pinchOff: 0.48,          // pinch ends when gap > this × hand size
+  pluckFingers: [8, 12],   // fingertips that can pluck (8 = index, 12 = middle)
+  baseFreq: 110,           // Hz for a string as long as the screen's short side (A2)
+  scale: [0, 3, 5, 7, 10], // minor pentatonic — every note sounds good together
+  videoDim: 0.28,          // 0 = full brightness camera, 1 = black
+};
+
+/* ---------------------------------------------------------------
+   DOM + canvas
+---------------------------------------------------------------- */
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+const startBtn = document.getElementById("startBtn");
+const statusEl = document.getElementById("status");
+const hintEl = document.getElementById("hint");
+let W = 0, H = 0, DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ---------------------------------------------------------------
+   Hand tracker (MediaPipe)
+---------------------------------------------------------------- */
+let handLandmarker = null;
+
+async function loadTracker() {
+  const fileset = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath:
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate,
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minHandPresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+  try {
+    handLandmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU"));
+  } catch (e) {
+    console.warn("GPU failed, using CPU", e);
+    handLandmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU"));
+  }
+}
+
+loadTracker()
+  .then(() => { startBtn.disabled = false; startBtn.textContent = "Start"; statusEl.textContent = "Ready. Tap Start and allow the camera."; })
+  .catch((e) => { statusEl.textContent = "Could not load the hand tracker. Check your internet and reload."; console.error(e); });
+
+/* ---------------------------------------------------------------
+   Camera
+---------------------------------------------------------------- */
+let facing = "user";   // "user" = selfie camera, "environment" = back camera
+let stream = null;
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+/* ---------------------------------------------------------------
+   Audio — Karplus-Strong plucked string + clean/drive + reverb
+---------------------------------------------------------------- */
+let AC = null, master, cleanGain, driveGain;
+let drive = false;
+const bufferCache = new Map();
+
+function setupAudio() {
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+
+  master = AC.createGain(); master.gain.value = 0.9;
+
+  // Clean path
+  cleanGain = AC.createGain(); cleanGain.gain.value = 1;
+
+  // Drive path (distortion + speaker-cabinet-ish low-pass)
+  const pre = AC.createGain(); pre.gain.value = 4;
+  const shaper = AC.createWaveShaper();
+  const curve = new Float32Array(2048);
+  for (let i = 0; i < curve.length; i++) { const x = (i / 1024) - 1; curve[i] = Math.tanh(x * 3.5); }
+  shaper.curve = curve; shaper.oversample = "4x";
+  const cab = AC.createBiquadFilter(); cab.type = "lowpass"; cab.frequency.value = 3800; cab.Q.value = 0.7;
+  driveGain = AC.createGain(); driveGain.gain.value = 0;
+
+  // Reverb
+  const verb = AC.createConvolver(); verb.buffer = makeImpulse(2.2);
+  const verbGain = AC.createGain(); verbGain.gain.value = 0.28;
+
+  const comp = AC.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.ratio.value = 4;
+
+  master.connect(cleanGain).connect(comp);
+  master.connect(pre); pre.connect(shaper).connect(cab).connect(driveGain).connect(comp);
+  comp.connect(AC.destination);
+  comp.connect(verb).connect(verbGain).connect(AC.destination);
+}
+
+function makeImpulse(seconds) {
+  const len = Math.floor(AC.sampleRate * seconds);
+  const buf = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+  }
+  return buf;
+}
+
+function pluckBuffer(freq) {
+  const key = Math.round(freq * 10);
+  if (bufferCache.has(key)) return bufferCache.get(key);
+  const sr = AC.sampleRate;
+  const N = Math.max(2, Math.round(sr / freq - 0.5));
+  const len = Math.floor(sr * 3);
+  const buf = AC.createBuffer(1, len, sr);
+  const out = buf.getChannelData(0);
+  const ring = new Float32Array(N);
+  // Slightly smoothed noise burst = softer, more guitar-like attack
+  let last = 0;
+  for (let i = 0; i < N; i++) { last = last * 0.4 + (Math.random() * 2 - 1) * 0.6; ring[i] = last; }
+  const decay = 0.9965 + Math.min(0.003, 30 / freq * 0.003);
+  let idx = 0;
+  for (let i = 0; i < len; i++) {
+    const a = ring[idx], b = ring[(idx + 1) % N];
+    out[i] = a;
+    ring[idx] = (a + b) * 0.5 * decay;
+    idx = (idx + 1) % N;
+  }
+  bufferCache.set(key, buf);
+  return buf;
+}
+
+function playNote(freq, velocity = 0.8, pan = 0) {
+  if (!AC) return;
+  const src = AC.createBufferSource();
+  src.buffer = pluckBuffer(freq);
+  const g = AC.createGain(); g.gain.value = 0.25 + velocity * 0.75;
+  const p = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  if (p) { p.pan.value = Math.max(-1, Math.min(1, pan)); src.connect(g).connect(p).connect(master); }
+  else src.connect(g).connect(master);
+  src.start();
+}
+
+/* ---------------------------------------------------------------
+   Music helpers
+---------------------------------------------------------------- */
+const NOTE_NAMES = ["A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#"];
+
+// Longer string -> lower note. Snaps to the scale so it always sounds musical.
+function lengthToNote(lengthPx) {
+  const ref = Math.min(W, H);
+  const raw = 12 * Math.log2(ref / Math.max(lengthPx, 10)); // semitones above base
+  const clamped = Math.max(0, Math.min(36, raw));
+  let best = 0, bestDist = 1e9;
+  for (let oct = 0; oct <= 3; oct++) {
+    for (const s of SETTINGS.scale) {
+      const n = oct * 12 + s;
+      if (n > 36) continue;
+      const d = Math.abs(n - clamped);
+      if (d < bestDist) { bestDist = d; best = n; }
+    }
+  }
+  const freq = SETTINGS.baseFreq * Math.pow(2, best / 12);
+  const octave = 2 + Math.floor((best + 9) / 12); // A2 base; octave number changes at C
+  const name = NOTE_NAMES[best % 12] + octave;
+  const hue = 55 + (best / 36) * 270;              // yellow -> cyan -> pink
+  return { freq, name, hue, semis: best };
+}
+
+/* ---------------------------------------------------------------
+   Strings + particles
+---------------------------------------------------------------- */
+// Positions are stored as fractions of the screen (0..1) so they survive rotation.
+const strings = [];
+const particles = [];
+
+function addString(ax, ay, bx, by, silent = false) {
+  const len = Math.hypot(bx - ax, by - ay);
+  if (len < SETTINGS.minStringLength) return null;
+  const note = lengthToNote(len);
+  const s = {
+    a: { x: ax / W, y: ay / H }, b: { x: bx / W, y: by / H },
+    ...note, amp: 0, born: performance.now(), lastPluck: 0, pluckAt: 0.5, phase: Math.random() * 6.28,
+  };
+  strings.push(s);
+  if (strings.length > SETTINGS.maxStrings) strings.shift();
+  if (!silent) { pluck(s, 0.5, 0.45, (ax + bx) / 2, (ay + by) / 2); }
+  return s;
+}
+
+function pluck(s, t, velocity, px, py) {
+  const now = performance.now();
+  if (now - s.lastPluck < 90) return;
+  s.lastPluck = now;
+  s.amp = Math.min(26, 8 + velocity * 22);
+  s.pluckAt = t;
+  s.vibStart = now;
+  playNote(s.freq, velocity, (px / W) * 2 - 1);
+  burst(px, py, s.hue, 22 + Math.round(velocity * 30));
+  // a few sparks along the whole string
+  const A = toPx(s.a), B = toPx(s.b);
+  for (let i = 0; i < 14; i++) {
+    const u = Math.random();
+    burst(A.x + (B.x - A.x) * u, A.y + (B.y - A.y) * u, s.hue, 1, 0.5);
+  }
+}
+
+function burst(x, y, hue, count, speed = 1) {
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const v = (1.5 + Math.random() * 6) * speed;
+    particles.push({
+      x, y, vx: Math.cos(ang) * v, vy: Math.sin(ang) * v - 1,
+      life: 1, decay: 0.015 + Math.random() * 0.03, hue: hue + (Math.random() * 40 - 20),
+    });
+  }
+  if (particles.length > 700) particles.splice(0, particles.length - 700);
+}
+
+const toPx = (p) => ({ x: p.x * W, y: p.y * H });
+
+/* ---------------------------------------------------------------
+   Hand state: pinch-to-draw + fingertip plucking
+---------------------------------------------------------------- */
+const hands = {};       // per-hand state, keyed by "Left"/"Right"
+const fingerPrev = {};  // previous fingertip positions, keyed by hand+finger
+let mirror = true;
+
+function landmarkToScreen(lm) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const scale = Math.max(W / vw, H / vh);
+  const dw = vw * scale, dh = vh * scale;
+  const dx = (W - dw) / 2, dy = (H - dh) / 2;
+  let x = dx + lm.x * dw;
+  if (mirror) x = W - x;
+  return { x, y: dy + lm.y * dh };
+}
+
+function processHands(result) {
+  const seen = new Set();
+  const n = result.landmarks ? result.landmarks.length : 0;
+
+  for (let i = 0; i < n; i++) {
+    const lms = result.landmarks[i];
+    let key = result.handedness?.[i]?.[0]?.categoryName || "H";
+    if (seen.has(key)) key += i;
+    seen.add(key);
+
+    const h = hands[key] || (hands[key] = { pinching: false, start: null, cur: null, tips: {} });
+    const P = (k) => landmarkToScreen(lms[k]);
+    const wrist = P(0), midMcp = P(9), thumb = P(4), index = P(8);
+    const handSize = Math.hypot(midMcp.x - wrist.x, midMcp.y - wrist.y) || 1;
+    const gap = Math.hypot(thumb.x - index.x, thumb.y - index.y) / handSize;
+    const pinchPt = { x: (thumb.x + index.x) / 2, y: (thumb.y + index.y) / 2 };
+
+    // Smooth the pinch point to reduce jitter
+    h.cur = h.cur ? { x: h.cur.x * 0.5 + pinchPt.x * 0.5, y: h.cur.y * 0.5 + pinchPt.y * 0.5 } : pinchPt;
+
+    if (!h.pinching && gap < SETTINGS.pinchOn) {
+      h.pinching = true; h.start = { ...h.cur };
+      burst(h.start.x, h.start.y, 60, 8, 0.6);
+    } else if (h.pinching && gap > SETTINGS.pinchOff) {
+      h.pinching = false;
+      addString(h.start.x, h.start.y, h.cur.x, h.cur.y);
+      h.start = null;
+    }
+
+    // Fingertips for drawing + plucking
+    h.tips = {};
+    for (const f of SETTINGS.pluckFingers) {
+      const tip = P(f);
+      h.tips[f] = tip;
+      const fk = key + ":" + f;
+      const prev = fingerPrev[fk];
+      fingerPrev[fk] = tip;
+      if (h.pinching || !prev) continue;
+      tryPluck(prev, tip);
+    }
+  }
+
+  // Forget hands that left the frame
+  for (const key of Object.keys(hands)) {
+    if (!seen.has(key)) {
+      delete hands[key];
+      for (const f of SETTINGS.pluckFingers) delete fingerPrev[key + ":" + f];
+    }
+  }
+}
+
+function tryPluck(p1, p2) {
+  const moved = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  if (moved < 2 || moved > Math.max(W, H) * 0.45) return; // ignore noise and tracking jumps
+  const now = performance.now();
+  const velocity = Math.min(1, moved / 45);
+  for (const s of strings) {
+    if (now - s.born < 350) continue; // don't pluck a string the moment it's drawn
+    const A = toPx(s.a), B = toPx(s.b);
+    const t = segmentHit(p1, p2, A, B);
+    if (t !== null) pluck(s, t, velocity, A.x + (B.x - A.x) * t, A.y + (B.y - A.y) * t);
+  }
+}
+
+// Returns position (0..1) along segment AB where segment p1p2 crosses it, or null.
+function segmentHit(p1, p2, A, B) {
+  const rx = p2.x - p1.x, ry = p2.y - p1.y;
+  const sx = B.x - A.x, sy = B.y - A.y;
+  const denom = rx * sy - ry * sx;
+  if (Math.abs(denom) < 1e-6) return null;
+  const qpx = A.x - p1.x, qpy = A.y - p1.y;
+  const u = (qpx * ry - qpy * rx) / denom; // along string
+  const t = (qpx * sy - qpy * sx) / denom; // along finger path
+  return (u >= 0 && u <= 1 && t >= 0 && t <= 1) ? u : null;
+}
+
+/* ---------------------------------------------------------------
+   Mouse / touch fallback: drag across strings to pluck
+---------------------------------------------------------------- */
+let pointerPrev = null;
+canvas.addEventListener("pointerdown", (e) => { pointerPrev = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener("pointermove", (e) => {
+  if (!pointerPrev) return;
+  const p = { x: e.clientX, y: e.clientY };
+  tryPluck(pointerPrev, p); pointerPrev = p;
+});
+["pointerup", "pointercancel", "pointerleave"].forEach((ev) => canvas.addEventListener(ev, () => (pointerPrev = null)));
+
+/* ---------------------------------------------------------------
+   Drawing
+---------------------------------------------------------------- */
+function drawVideo() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); return; }
+  const scale = Math.max(W / vw, H / vh);
+  const dw = vw * scale, dh = vh * scale;
+  ctx.save();
+  if (mirror) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  ctx.restore();
+  ctx.fillStyle = `rgba(0,0,0,${SETTINGS.videoDim})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawString(s, now) {
+  const A = toPx(s.a), B = toPx(s.b);
+  const dx = B.x - A.x, dy = B.y - A.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len; // normal direction
+
+  // Vibration decays over time; a tiny idle shimmer keeps strings alive
+  const age = s.vibStart ? (now - s.vibStart) / 1000 : 99;
+  const amp = s.amp * Math.exp(-age * 2.2) + 0.6;
+  const visFreq = 7 + s.semis * 0.35; // visual wobble speed (not the audio pitch)
+  const segs = 48;
+
+  const strands = [
+    { off: 0, w: 1.4 },
+    { off: 2.1, w: 1.0 },
+    { off: 4.2, w: 1.0 },
+  ];
+
+  for (const layer of [{ w: 9, a: 0.10 }, { w: 4, a: 0.28 }, { w: 1.6, a: 0.95 }]) {
+    for (const st of strands) {
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs;
+        // Shape: fundamental + a harmonic weighted by where it was plucked
+        const shape = Math.sin(Math.PI * u) + 0.35 * Math.sin(2 * Math.PI * u) * Math.sin(Math.PI * s.pluckAt * 2);
+        const wob = Math.sin(now / 1000 * visFreq * Math.PI * 2 + st.off + s.phase);
+        const d = amp * shape * wob * (st.off === 0 ? 1 : 0.75);
+        const x = A.x + dx * u + nx * d, y = A.y + dy * u + ny * d;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      }
+      const light = layer.w < 2 ? 88 : 62;
+      ctx.strokeStyle = `hsla(${s.hue + st.off * 6},100%,${light}%,${layer.a * (st.off === 0 ? 1 : 0.7)})`;
+      ctx.lineWidth = layer.w * st.w;
+      ctx.stroke();
+    }
+  }
+
+  // Small "fret" ticks along the string
+  ctx.strokeStyle = `hsla(${s.hue},100%,85%,0.55)`;
+  ctx.lineWidth = 1;
+  const tickCount = Math.floor(len / 38);
+  for (let i = 1; i < tickCount; i++) {
+    const u = i / tickCount;
+    const x = A.x + dx * u, y = A.y + dy * u, t = i % 4 === 0 ? 7 : 4;
+    ctx.beginPath(); ctx.moveTo(x - nx * t, y - ny * t); ctx.lineTo(x + nx * t, y + ny * t); ctx.stroke();
+  }
+
+  // End points: little rings with crosshair ticks
+  for (const P of [A, B]) {
+    ctx.strokeStyle = `hsla(${s.hue},100%,90%,0.95)`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(P.x, P.y, 5, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(P.x - nx * 11, P.y - ny * 11); ctx.lineTo(P.x + nx * 11, P.y + ny * 11); ctx.stroke();
+  }
+
+  // Note label
+  ctx.fillStyle = `hsla(${s.hue},100%,85%,0.75)`;
+  ctx.font = "600 11px system-ui, sans-serif";
+  ctx.fillText(s.name, B.x + 9, B.y - 8);
+
+  // Shed a few sparks while vibrating hard
+  if (amp > 6 && Math.random() < 0.35) {
+    const u = Math.random();
+    burst(A.x + dx * u, A.y + dy * u, s.hue, 1, 0.4);
+  }
+}
+
+function drawParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.vx *= 0.97; p.vy *= 0.97;
+    p.life -= p.decay;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.strokeStyle = `hsla(${p.hue},100%,${70 + p.life * 25}%,${p.life})`;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 2.2, p.y - p.vy * 2.2); ctx.stroke();
+  }
+}
+
+function drawHands() {
+  for (const h of Object.values(hands)) {
+    // Fingertip glows
+    for (const tip of Object.values(h.tips)) {
+      const g = ctx.createRadialGradient(tip.x, tip.y, 0, tip.x, tip.y, 14);
+      g.addColorStop(0, "rgba(255,255,255,0.9)"); g.addColorStop(1, "rgba(120,220,255,0)");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(tip.x, tip.y, 14, 0, Math.PI * 2); ctx.fill();
+    }
+    if (h.cur) {
+      ctx.strokeStyle = h.pinching ? "rgba(255,240,140,0.95)" : "rgba(255,255,255,0.35)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(h.cur.x, h.cur.y, h.pinching ? 8 : 12, 0, Math.PI * 2); ctx.stroke();
+    }
+    // Preview of the string being drawn
+    if (h.pinching && h.start) {
+      const len = Math.hypot(h.cur.x - h.start.x, h.cur.y - h.start.y);
+      const note = len >= SETTINGS.minStringLength ? lengthToNote(len) : null;
+      ctx.setLineDash([6, 6]);
+      ctx.strokeStyle = note ? `hsla(${note.hue},100%,75%,0.9)` : "rgba(255,255,255,0.5)";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(h.start.x, h.start.y); ctx.lineTo(h.cur.x, h.cur.y); ctx.stroke();
+      ctx.setLineDash([]);
+      if (note) {
+        ctx.fillStyle = "#fff"; ctx.font = "700 14px system-ui, sans-serif";
+        ctx.fillText(note.name, h.cur.x + 14, h.cur.y - 12);
+      }
+      if (Math.random() < 0.5) burst(h.cur.x, h.cur.y, note ? note.hue : 60, 1, 0.5);
+    }
+  }
+}
+
+/* ---------------------------------------------------------------
+   Main loop
+---------------------------------------------------------------- */
+let lastVideoTime = -1;
+
+function loop() {
+  const now = performance.now();
+  if (handLandmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    try { processHands(handLandmarker.detectForVideo(video, now)); } catch (e) { console.warn(e); }
+  }
+
+  drawVideo();
+  ctx.globalCompositeOperation = "lighter"; // additive = glow
+  for (const s of strings) drawString(s, now);
+  drawParticles();
+  drawHands();
+  ctx.globalCompositeOperation = "source-over";
+
+  requestAnimationFrame(loop);
+}
+
+/* ---------------------------------------------------------------
+   Buttons
+---------------------------------------------------------------- */
+startBtn.addEventListener("click", async () => {
+  startBtn.disabled = true;
+  statusEl.textContent = "Starting camera…";
+  try {
+    setupAudio();               // must happen inside a tap (iPhone rule)
+    await AC.resume();
+    await startCamera();
+    document.getElementById("intro").style.display = "none";
+    document.getElementById("bar").style.display = "flex";
+    hintEl.style.display = "block";
+    setTimeout(() => (hintEl.style.opacity = "0"), 7000);
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    startBtn.disabled = false;
+    statusEl.textContent = location.protocol === "https:" || location.hostname === "localhost"
+      ? "Camera blocked. Allow camera access in your browser settings, then try again."
+      : "Camera needs a secure (https://) address. See the setup steps.";
+  }
+});
+
+document.getElementById("undoBtn").onclick = () => strings.pop();
+document.getElementById("clearBtn").onclick = () => { strings.length = 0; };
+
+document.getElementById("presetBtn").onclick = () => {
+  // Six horizontal strings, longest (lowest) at the bottom, like a guitar neck
+  strings.length = 0;
+  const lengths = [0.95, 0.80, 0.66, 0.54, 0.44, 0.36]; // fraction of short side
+  const ref = Math.min(W, H);
+  const top = H * 0.25, gap = (H * 0.5) / 5;
+  lengths.slice().reverse().forEach((f, i) => {
+    const L = Math.min(W * 0.9, f * ref * (W > H ? 1.3 : 1));
+    const y = top + gap * i;
+    const s = addString(W / 2 - L / 2, y, W / 2 + L / 2, y, true);
+    if (s) s.born = 0;
+  });
+};
+
+const toneBtn = document.getElementById("toneBtn");
+toneBtn.onclick = () => {
+  drive = !drive;
+  const t = AC.currentTime;
+  cleanGain.gain.setTargetAtTime(drive ? 0 : 1, t, 0.02);
+  driveGain.gain.setTargetAtTime(drive ? 0.55 : 0, t, 0.02);
+  toneBtn.textContent = drive ? "🔥 Drive" : "🎸 Clean";
+};
+
+document.getElementById("flipBtn").onclick = async () => {
+  facing = facing === "user" ? "environment" : "user";
+  mirror = facing === "user";
+  try { await startCamera(); } catch (e) { facing = "user"; mirror = true; await startCamera(); }
+};
+</script>
+</body>
+</html>
